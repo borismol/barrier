@@ -61,7 +61,8 @@ Server::Server(
 		barrier::Screen* screen,
 		IEventQueue* events,
 		SocketMultiplexer* socketMultiplexer,
-		ServerArgs const& args) :
+		ServerArgs const& args,
+		std::function<void()> reloadConfig) :
 	m_mock(false),
 	m_primaryClient(primaryClient),
 	m_active(primaryClient),
@@ -138,11 +139,10 @@ Server::Server(
 	if (m_externalCommandServer != NULL) {
 		// allow the external command channel to trigger a configuration
 		// reload, using the same path as SIGHUP.
-		m_externalCommandServer->setCommandHandler(EXTERNAL_COMMAND_RELOAD_CONFIG,
-				[this]() {
-					m_events->addEvent(Event(m_events->forServerApp().reloadConfig(),
-							m_events->getSystemTarget()));
-				});
+		if (reloadConfig) {
+			m_externalCommandServer->setCommandHandler(EXTERNAL_COMMAND_RELOAD_CONFIG,
+					reloadConfig);
+		}
 	}
 
 	// install event handlers

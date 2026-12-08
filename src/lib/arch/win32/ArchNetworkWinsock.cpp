@@ -23,6 +23,17 @@
 #include "arch/Arch.h"
 
 #include <malloc.h>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+// Per-thread wakeup socket pair used to interrupt WSAPoll().  A pair is
+// created lazily by the thread that calls pollSocket() and is also used by
+// unblockPollSocket() from other threads.
+struct WakeSocketPair {
+    SOCKET read;
+    SOCKET write;
+};
 
 static const int s_family[] = {
     PF_UNSPEC,
@@ -40,6 +51,7 @@ static int (PASCAL FAR *close_winsock)(SOCKET s);
 static int (PASCAL FAR *connect_winsock)(SOCKET s, const struct sockaddr FAR *name, int namelen);
 static int (PASCAL FAR *gethostname_winsock)(char FAR * name, int namelen);
 static int (PASCAL FAR *getsockerror_winsock)(void);
+static int (PASCAL FAR *getsockname_winsock)(SOCKET s, struct sockaddr FAR *name, int FAR *namelen);
 static int (PASCAL FAR *getsockopt_winsock)(SOCKET s, int level, int optname, void FAR * optval, int FAR *optlen);
 static u_short (PASCAL FAR *htons_winsock)(u_short v);
 static char FAR * (PASCAL FAR *inet_ntoa_winsock)(struct in_addr in);
@@ -57,13 +69,7 @@ static struct hostent FAR * (PASCAL FAR *gethostbyaddr_winsock)(const char FAR *
 static struct hostent FAR * (PASCAL FAR *gethostbyname_winsock)(const char FAR * name);
 static int (PASCAL FAR *WSACleanup_winsock)(void);
 static int (PASCAL FAR *WSAFDIsSet_winsock)(SOCKET, fd_set FAR * fdset);
-static WSAEVENT (PASCAL FAR *WSACreateEvent_winsock)(void);
-static BOOL (PASCAL FAR *WSACloseEvent_winsock)(WSAEVENT);
-static BOOL (PASCAL FAR *WSASetEvent_winsock)(WSAEVENT);
-static BOOL (PASCAL FAR *WSAResetEvent_winsock)(WSAEVENT);
-static int (PASCAL FAR *WSAEventSelect_winsock)(SOCKET, WSAEVENT, long);
-static DWORD (PASCAL FAR *WSAWaitForMultipleEvents_winsock)(DWORD, const WSAEVENT FAR*, BOOL, DWORD, BOOL);
-static int (PASCAL FAR *WSAEnumNetworkEvents_winsock)(SOCKET, WSAEVENT, LPWSANETWORKEVENTS);
+static int (PASCAL FAR *WSAPoll_winsock)(WSAPOLLFD*, ULONG, INT);
 
 #undef FD_ISSET
 #define FD_ISSET(fd, set) WSAFDIsSet_winsock((SOCKET)(fd), (fd_set FAR *)(set))
@@ -104,6 +110,14 @@ ArchNetworkWinsock::ArchNetworkWinsock() :
 
 ArchNetworkWinsock::~ArchNetworkWinsock()
 {
+    {
+        std::lock_guard<std::mutex> lock(m_wakeMutex);
+        for (auto it = m_wakeSockets.begin(); it != m_wakeSockets.end(); ++it) {
+            closeWakeSocket(it->second);
+        }
+        m_wakeSockets.clear();
+    }
+
     if (s_networkModule != NULL) {
         WSACleanup_winsock();
         ::FreeLibrary(s_networkModule);
@@ -113,11 +127,6 @@ ArchNetworkWinsock::~ArchNetworkWinsock()
     }
     if (m_mutex != NULL) {
         ARCH->closeMutex(m_mutex);
-    }
-
-    EventList::iterator it;
-    for (it = m_unblockEvents.begin(); it != m_unblockEvents.end(); it++) {
-        delete *it;
     }
 }
 
@@ -175,6 +184,7 @@ ArchNetworkWinsock::initModule(HMODULE module)
     setfunc(connect_winsock, connect, int (PASCAL FAR *)(SOCKET s, const struct sockaddr FAR *name, int namelen));
     setfunc(gethostname_winsock, gethostname, int (PASCAL FAR *)(char FAR * name, int namelen));
     setfunc(getsockerror_winsock, WSAGetLastError, int (PASCAL FAR *)(void));
+    setfunc(getsockname_winsock, getsockname, int (PASCAL FAR *)(SOCKET s, struct sockaddr FAR * name, int FAR * namelen));
     setfunc(getsockopt_winsock, getsockopt, int (PASCAL FAR *)(SOCKET s, int level, int optname, void FAR * optval, int FAR *optlen));
     setfunc(htons_winsock, htons, u_short (PASCAL FAR *)(u_short v));
     setfunc(inet_ntoa_winsock, inet_ntoa, char FAR * (PASCAL FAR *)(struct in_addr in));
@@ -192,13 +202,7 @@ ArchNetworkWinsock::initModule(HMODULE module)
     setfunc(gethostbyname_winsock, gethostbyname, struct hostent FAR * (PASCAL FAR *)(const char FAR * name));
     setfunc(WSACleanup_winsock, WSACleanup, int (PASCAL FAR *)(void));
     setfunc(WSAFDIsSet_winsock, __WSAFDIsSet, int (PASCAL FAR *)(SOCKET, fd_set FAR *));
-    setfunc(WSACreateEvent_winsock, WSACreateEvent, WSAEVENT (PASCAL FAR *)(void));
-    setfunc(WSACloseEvent_winsock, WSACloseEvent, BOOL (PASCAL FAR *)(WSAEVENT));
-    setfunc(WSASetEvent_winsock, WSASetEvent, BOOL (PASCAL FAR *)(WSAEVENT));
-    setfunc(WSAResetEvent_winsock, WSAResetEvent, BOOL (PASCAL FAR *)(WSAEVENT));
-    setfunc(WSAEventSelect_winsock, WSAEventSelect, int (PASCAL FAR *)(SOCKET, WSAEVENT, long));
-    setfunc(WSAWaitForMultipleEvents_winsock, WSAWaitForMultipleEvents, DWORD (PASCAL FAR *)(DWORD, const WSAEVENT FAR*, BOOL, DWORD, BOOL));
-    setfunc(WSAEnumNetworkEvents_winsock, WSAEnumNetworkEvents, int (PASCAL FAR *)(SOCKET, WSAEVENT, LPWSANETWORKEVENTS));
+    setfunc(WSAPoll_winsock, WSAPoll, int (PASCAL FAR *)(WSAPOLLFD*, ULONG, INT));
 
     s_networkModule = module;
 }
@@ -228,8 +232,6 @@ ArchNetworkWinsock::newSocket(EAddressFamily family, ESocketType type)
     ArchSocketImpl* socket = new ArchSocketImpl;
     socket->m_socket        = fd;
     socket->m_refCount      = 1;
-    socket->m_event         = WSACreateEvent_winsock();
-    socket->m_pollWrite     = true;
     return socket;
 }
 
@@ -265,7 +267,6 @@ ArchNetworkWinsock::closeSocket(ArchSocket s)
             ARCH->unlockMutex(m_mutex);
             throwError(err);
         }
-        WSACloseEvent_winsock(s->m_event);
         delete s;
     }
 }
@@ -310,8 +311,9 @@ ArchNetworkWinsock::listenOnSocket(ArchSocket s)
 {
     assert(s != NULL);
 
-    // hardcoding backlog
-    if (listen_winsock(s->m_socket, 3) == SOCKET_ERROR) {
+    // use the platform maximum: several short-lived connections (for
+    // example the external command channel) can arrive at once
+    if (listen_winsock(s->m_socket, SOMAXCONN) == SOCKET_ERROR) {
         throwError(getsockerror_winsock());
     }
 }
@@ -356,8 +358,6 @@ ArchNetworkWinsock::acceptSocket(ArchSocket s, ArchNetAddress* const addr)
     // initialize socket
     socket->m_socket    = fd;
     socket->m_refCount  = 1;
-    socket->m_event     = WSACreateEvent_winsock();
-    socket->m_pollWrite = true;
 
     // copy address if requested
     if (addr != NULL) {
@@ -387,167 +387,246 @@ ArchNetworkWinsock::connectSocket(ArchSocket s, ArchNetAddress addr)
     return true;
 }
 
+WakeSocketPair*
+ArchNetworkWinsock::createWakeSocket()
+{
+    WakeSocketPair* pair = new WakeSocketPair;
+    pair->read = INVALID_SOCKET;
+    pair->write = INVALID_SOCKET;
+
+    SOCKET readSocket = socket_winsock(PF_INET, SOCK_DGRAM, 0);
+    if (readSocket == INVALID_SOCKET) {
+        delete pair;
+        return NULL;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = inet_addr_winsock("127.0.0.1");
+    addr.sin_port = 0;
+
+    if (bind_winsock(readSocket, (struct sockaddr*)&addr, (int)sizeof(addr)) == SOCKET_ERROR) {
+        close_winsock(readSocket);
+        delete pair;
+        return NULL;
+    }
+
+    int addrLength = (int)sizeof(addr);
+    if (getsockname_winsock(readSocket, (struct sockaddr*)&addr, &addrLength) == SOCKET_ERROR) {
+        close_winsock(readSocket);
+        delete pair;
+        return NULL;
+    }
+
+    SOCKET writeSocket = socket_winsock(PF_INET, SOCK_DGRAM, 0);
+    if (writeSocket == INVALID_SOCKET) {
+        close_winsock(readSocket);
+        delete pair;
+        return NULL;
+    }
+
+    if (connect_winsock(writeSocket, (struct sockaddr*)&addr, (int)sizeof(addr)) == SOCKET_ERROR) {
+        close_winsock(writeSocket);
+        close_winsock(readSocket);
+        delete pair;
+        return NULL;
+    }
+
+    try {
+        setBlockingOnSocket(readSocket, false);
+        setBlockingOnSocket(writeSocket, false);
+    }
+    catch (...) {
+        close_winsock(writeSocket);
+        close_winsock(readSocket);
+        delete pair;
+        return NULL;
+    }
+
+    pair->read = readSocket;
+    pair->write = writeSocket;
+    return pair;
+}
+
+WakeSocketPair*
+ArchNetworkWinsock::getOrCreateWakeSocket(ArchThread thread)
+{
+    std::lock_guard<std::mutex> lock(m_wakeMutex);
+
+    std::map<ArchThread, WakeSocketPair*>::iterator i = m_wakeSockets.find(thread);
+    if (i != m_wakeSockets.end()) {
+        return i->second;
+    }
+
+    WakeSocketPair* pair = createWakeSocket();
+    if (pair != NULL) {
+        m_wakeSockets.insert(std::make_pair(thread, pair));
+    }
+    return pair;
+}
+
+void
+ArchNetworkWinsock::closeWakeSocket(WakeSocketPair* pair)
+{
+    if (pair == NULL) {
+        return;
+    }
+    if (pair->read != INVALID_SOCKET) {
+        close_winsock(pair->read);
+    }
+    if (pair->write != INVALID_SOCKET) {
+        close_winsock(pair->write);
+    }
+    delete pair;
+}
+
 int
 ArchNetworkWinsock::pollSocket(PollEntry pe[], int num, double timeout)
 {
-    int i;
-    DWORD n;
-
-    // prepare sockets and wait list
-    bool canWrite = false;
-    WSAEVENT* events = (WSAEVENT*)alloca((num + 1) * sizeof(WSAEVENT));
-    for (i = 0, n = 0; i < num; ++i) {
-        // reset return flags
+    // reset return flags
+    for (int i = 0; i < num; ++i) {
         pe[i].m_revents = 0;
+    }
 
+    ArchMultithreadWindows* mt = ArchMultithreadWindows::getInstance();
+    ArchThread thread = mt->newCurrentThread();
+    WakeSocketPair* wake = getOrCreateWakeSocket(thread);
+    ARCH->closeThread(thread);
+
+    std::vector<WSAPOLLFD> pfds;
+    std::vector<int> pollIndex;
+    pfds.reserve(num + 1);
+    pollIndex.reserve(num + 1);
+
+    for (int i = 0; i < num; ++i) {
         // set invalid flag if socket is bogus then go to next socket
         if (pe[i].m_socket == NULL) {
             pe[i].m_revents |= kPOLLNVAL;
             continue;
         }
 
-        // select desired events
-        long socketEvents = 0;
+        short events = 0;
         if ((pe[i].m_events & kPOLLIN) != 0) {
-            socketEvents |= FD_READ | FD_ACCEPT | FD_CLOSE;
+            events |= (short)POLLRDNORM;
         }
         if ((pe[i].m_events & kPOLLOUT) != 0) {
-            socketEvents |= FD_WRITE | FD_CONNECT | FD_CLOSE;
-
-            // if m_pollWrite is false then we assume the socket is
-            // writable.  winsock doesn't signal writability except
-            // when the state changes from unwritable.
-            if (!pe[i].m_socket->m_pollWrite) {
-                canWrite         = true;
-                pe[i].m_revents |= kPOLLOUT;
-            }
+            events |= (short)POLLWRNORM;
         }
-
-        // if no events then ignore socket
-        if (socketEvents == 0) {
+        if (events == 0) {
             continue;
         }
 
-        // select socket for desired events
-        WSAEventSelect_winsock(pe[i].m_socket->m_socket,
-                            pe[i].m_socket->m_event, socketEvents);
-
-        // add socket event to wait list
-        events[n++] = pe[i].m_socket->m_event;
+        WSAPOLLFD pfd;
+        pfd.fd = pe[i].m_socket->m_socket;
+        pfd.events = events;
+        pfd.revents = 0;
+        pfds.push_back(pfd);
+        pollIndex.push_back(i);
     }
 
-    // if no sockets then return immediately
-    if (n == 0) {
+    // Add the wakeup socket.  It is per poller thread, so a thread that is
+    // blocked here can always be woken by unblockPollSocket().
+    int wakeIndex = -1;
+    if (wake != NULL) {
+        WSAPOLLFD pfd;
+        pfd.fd = wake->read;
+        pfd.events = (short)POLLRDNORM;
+        pfd.revents = 0;
+        wakeIndex = (int)pfds.size();
+        pfds.push_back(pfd);
+    }
+
+    if (pfds.empty()) {
+        // No wakeup socket and no pollable sockets; avoid a busy loop.
+        ARCH->sleep(0.1);
         return 0;
     }
 
-    // add the unblock event
-    ArchMultithreadWindows* mt = ArchMultithreadWindows::getInstance();
-    ArchThread thread     = mt->newCurrentThread();
-    WSAEVENT* unblockEvent = (WSAEVENT*)mt->getNetworkDataForThread(thread);
-    ARCH->closeThread(thread);
-    if (unblockEvent == NULL) {
-        unblockEvent  = new WSAEVENT;
-        m_unblockEvents.push_back(unblockEvent);
-        *unblockEvent = WSACreateEvent_winsock();
-        mt->setNetworkDataForCurrentThread(unblockEvent);
-    }
-    events[n++] = *unblockEvent;
-
-    // prepare timeout
-    DWORD t = (timeout < 0.0) ? INFINITE : (DWORD)(1000.0 * timeout);
-    if (canWrite) {
-        // if we know we can write then don't block
-        t = 0;
+    INT t = (timeout < 0.0) ? -1 : (INT)(1000.0 * timeout);
+    if (wake == NULL) {
+        // Without a wakeup socket we cannot block indefinitely: another
+        // thread may be waiting to add or remove a socket.
+        if (t < 0 || t > 100) {
+            t = 100;
+        }
     }
 
-    // wait
-    DWORD result = WSAWaitForMultipleEvents_winsock(n, events, FALSE, t, FALSE);
-
-    // reset the unblock event
-    WSAResetEvent_winsock(*unblockEvent);
-
-    // handle results
-    if (result == WSA_WAIT_FAILED) {
-        if (getsockerror_winsock() == WSAEINTR) {
+    int n = WSAPoll_winsock(&pfds[0], (ULONG)pfds.size(), t);
+    if (n == SOCKET_ERROR) {
+        int err = getsockerror_winsock();
+        if (err == WSAEINTR) {
             // interrupted system call
             ARCH->testCancelThread();
             return 0;
         }
-        throwError(getsockerror_winsock());
+        throwError(err);
     }
-    if (result == WSA_WAIT_TIMEOUT && !canWrite) {
+    if (n == 0) {
         return 0;
     }
-    if (result == WSA_WAIT_EVENT_0 + n - 1) {
-        // the unblock event was signalled
-        return 0;
+
+    // drain the wakeup socket if it fired
+    if (wakeIndex >= 0 &&
+        (pfds[wakeIndex].revents & (POLLRDNORM | POLLERR | POLLHUP)) != 0) {
+        char buffer[64];
+        for (;;) {
+            int r = recv_winsock(wake->read, buffer, (int)sizeof(buffer), 0);
+            if (r == SOCKET_ERROR || r == 0) {
+                break;
+            }
+        }
     }
-    for (i = 0, n = 0; i < num; ++i) {
-        // skip events we didn't check
-        if (pe[i].m_socket == NULL ||
-            (pe[i].m_events & (kPOLLIN | kPOLLOUT)) == 0) {
+
+    int count = 0;
+    for (size_t k = 0; k < pollIndex.size(); ++k) {
+        int i = pollIndex[k];
+        short revents = pfds[k].revents;
+        if (revents == 0) {
             continue;
         }
 
-        // get events
-        WSANETWORKEVENTS info;
-        if (WSAEnumNetworkEvents_winsock(pe[i].m_socket->m_socket,
-                            pe[i].m_socket->m_event, &info) == SOCKET_ERROR) {
-            continue;
-        }
-        if ((info.lNetworkEvents & FD_READ) != 0) {
+        // a hangup is reported as readability so the socket code can read
+        // any remaining data and then observe EOF.  If the socket is also
+        // polled for writability, let it try to flush pending output, like
+        // the old FD_CLOSE handling did.
+        if ((revents & (POLLRDNORM | POLLIN)) != 0 ||
+            ((revents & POLLHUP) != 0 && (pe[i].m_events & kPOLLIN) != 0)) {
             pe[i].m_revents |= kPOLLIN;
         }
-        if ((info.lNetworkEvents & FD_ACCEPT) != 0) {
-            pe[i].m_revents |= kPOLLIN;
-        }
-        if ((info.lNetworkEvents & FD_WRITE) != 0) {
+        if ((revents & (POLLWRNORM | POLLOUT)) != 0 ||
+            ((revents & POLLHUP) != 0 && (pe[i].m_events & kPOLLOUT) != 0)) {
             pe[i].m_revents |= kPOLLOUT;
-
-            // socket is now writable so don't bothing polling for
-            // writable until it becomes unwritable.
-            pe[i].m_socket->m_pollWrite = false;
         }
-        if ((info.lNetworkEvents & FD_CONNECT) != 0) {
-            if (info.iErrorCode[FD_CONNECT_BIT] != 0) {
-                pe[i].m_revents |= kPOLLERR;
-            }
-            else {
-                pe[i].m_revents |= kPOLLOUT;
-                pe[i].m_socket->m_pollWrite = false;
-            }
+        if ((revents & POLLERR) != 0) {
+            pe[i].m_revents |= kPOLLERR;
         }
-        if ((info.lNetworkEvents & FD_CLOSE) != 0) {
-            if (info.iErrorCode[FD_CLOSE_BIT] != 0) {
-                pe[i].m_revents |= kPOLLERR;
-            }
-            else {
-                if ((pe[i].m_events & kPOLLIN) != 0) {
-                    pe[i].m_revents |= kPOLLIN;
-                }
-                if ((pe[i].m_events & kPOLLOUT) != 0) {
-                    pe[i].m_revents |= kPOLLOUT;
-                }
-            }
-        }
-        if (pe[i].m_revents != 0) {
-            ++n;
+        if ((revents & POLLNVAL) != 0) {
+            pe[i].m_revents |= kPOLLNVAL;
         }
     }
 
-    return (int)n;
+    // count every entry that has an event, including sockets that were
+    // marked invalid before the poll
+    for (int i = 0; i < num; ++i) {
+        if (pe[i].m_revents != 0) {
+            ++count;
+        }
+    }
+
+    return count;
 }
 
 void
 ArchNetworkWinsock::unblockPollSocket(ArchThread thread)
 {
-    // set the unblock event
-    ArchMultithreadWindows* mt = ArchMultithreadWindows::getInstance();
-    WSAEVENT* unblockEvent = (WSAEVENT*)mt->getNetworkDataForThread(thread);
-    if (unblockEvent != NULL) {
-        WSASetEvent_winsock(*unblockEvent);
+    WakeSocketPair* wake = getOrCreateWakeSocket(thread);
+    if (wake == NULL) {
+        return;
     }
+
+    char byte = 0;
+    send_winsock(wake->write, &byte, 1, 0);
 }
 
 size_t
@@ -578,7 +657,6 @@ ArchNetworkWinsock::writeSocket(ArchSocket s, const void* buf, size_t len)
             return 0;
         }
         if (err == WSAEWOULDBLOCK) {
-            s->m_pollWrite = true;
             return 0;
         }
         throwError(err);

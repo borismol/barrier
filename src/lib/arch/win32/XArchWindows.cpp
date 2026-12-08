@@ -57,6 +57,9 @@ XArchEvalWinsock::eval() const noexcept
     // may not look up network error messages correctly.  we'll have
     // to do it ourself.
     static const struct { int m_code; const char* m_msg; } s_netErrorCodes[] = {
+        /* 6     */{WSA_INVALID_HANDLE,   "Invalid handle"},
+        /* 8     */{WSA_NOT_ENOUGH_MEMORY, "Not enough memory"},
+        /* 87    */{WSA_INVALID_PARAMETER, "Invalid parameter"},
         /* 10004 */{WSAEINTR,           "The (blocking) call was canceled via WSACancelBlockingCall"},
         /* 10009 */{WSAEBADF,           "Bad file handle"},
         /* 10013 */{WSAEACCES,          "The requested address is a broadcast address, but the appropriate flag was not set"},

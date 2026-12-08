@@ -52,10 +52,26 @@ void ExternalCommandServer::handleClientConnecting(const Event &, void *)
     LOG((CLOG_DEBUG "accepted ExternalCommand client connection"));
 
     ExternalCommandClientProxy *proxy = nullptr;
+    bool rejected = false;
+    size_t clientCount = 0;
     {
         std::lock_guard<std::mutex> lock(m_clientsMutex);
-        proxy = new ExternalCommandClientProxy(*stream, m_events);
-        m_clients.push_back(proxy);
+        clientCount = m_clients.size();
+        if (clientCount >= kMaxClients) {
+            rejected = true;
+        }
+        else {
+            proxy = new ExternalCommandClientProxy(*stream, m_events);
+            m_clients.push_back(proxy);
+        }
+    }
+
+    if (rejected) {
+        LOG((CLOG_WARN "too many external command clients (%d), rejecting connection",
+             (int)clientCount));
+        // closing the stream also removes it from the multiplexer
+        delete stream;
+        return;
     }
 
     m_events->adoptHandler(
@@ -96,6 +112,8 @@ void ExternalCommandServer::handleMessageReceived(const Event &e, void *)
     if (handler != m_commandHandlers.end()) {
         LOG((CLOG_DEBUG "External command %s (reserved)", m->getData().c_str()));
         handler->second();
+        // the event that carried this message was marked kDontFreeData
+        delete m;
         return;
     }
 

@@ -111,28 +111,47 @@ TCPListenSocket::getEventTarget() const
 IDataSocket*
 TCPListenSocket::accept()
 {
-    IDataSocket* socket = NULL;
+    if (m_socket == NULL) {
+        return NULL;
+    }
+
+    ArchSocket accepted = NULL;
     try {
-        socket = new TCPSocket(m_events, m_socketMultiplexer, ARCH->acceptSocket(m_socket, NULL));
-        if (socket != NULL) {
-            setListeningJob();
-        }
-        return socket;
+        accepted = ARCH->acceptSocket(m_socket, NULL);
     }
     catch (XArchNetwork&) {
-        if (socket != NULL) {
-            delete socket;
+        // A connection may be aborted between poll() and accept().  The
+        // listening job was removed when the connection was signalled, so
+        // put it back before returning.
+        if (m_socket != NULL) {
             setListeningJob();
         }
         return NULL;
     }
-    catch (std::exception &ex) {
-        if (socket != NULL) {
-            delete socket;
+
+    if (accepted == NULL) {
+        // No pending connection (EAGAIN/WOULDBLOCK).  Re-arm the listener.
+        if (m_socket != NULL) {
             setListeningJob();
         }
-        throw ex;
+        return NULL;
     }
+
+    IDataSocket* socket = NULL;
+    try {
+        socket = new TCPSocket(m_events, m_socketMultiplexer, accepted);
+    }
+    catch (...) {
+        if (m_socket != NULL) {
+            setListeningJob();
+        }
+        throw;
+    }
+
+    if (m_socket != NULL) {
+        setListeningJob();
+    }
+    return socket;
 }
 
 void

@@ -78,6 +78,7 @@ ServerApp::ServerApp(IEventQueue* events, CreateTaskBarReceiverFunc createTaskBa
     m_primaryClient(NULL),
     m_listener(NULL),
     m_timer(NULL),
+    m_reloadPending(false),
     m_barrierAddress(NULL)
 {
 }
@@ -194,14 +195,25 @@ ServerApp::help()
 void
 ServerApp::reloadSignalHandler(Arch::ESignal, void*)
 {
-    IEventQueue* events = App::instance().getEvents();
-    events->addEvent(Event(events->forServerApp().reloadConfig(),
-        events->getSystemTarget()));
+    instance().queueReload();
+}
+
+void
+ServerApp::queueReload()
+{
+    // A reload is already queued; one reload is enough for a burst of
+    // external commands or signals.
+    if (m_reloadPending.exchange(true)) {
+        return;
+    }
+    m_events->addEvent(Event(m_events->forServerApp().reloadConfig(),
+        m_events->getSystemTarget()));
 }
 
 void
 ServerApp::reloadConfig(const Event&, void*)
 {
+    m_reloadPending = false;
     LOG((CLOG_DEBUG "reload configuration"));
 
     // keep the auxiliary file in sync with the configuration on every reload
@@ -543,6 +555,7 @@ ServerApp::closeClientListener(ClientListener* listen)
 void
 ServerApp::stopServer()
 {
+    m_reloadPending = false;
     if (m_serverState == kStarted) {
         closeServer(m_server);
         closeClientListener(m_listener);
@@ -880,7 +893,8 @@ Server*
 ServerApp::openServer(Config& config, PrimaryClient* primaryClient)
 {
     Server* server = new Server(config, primaryClient, m_serverScreen, m_events,
-                                getSocketMultiplexer(), args());
+                                getSocketMultiplexer(), args(),
+                                [this]() { queueReload(); });
     try {
         m_events->adoptHandler(
             m_events->forServer().disconnected(), server,

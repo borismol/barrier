@@ -32,17 +32,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <list>
+#include <map>
+#include <mutex>
 
 #pragma comment(lib, "ws2_32.lib")
 
 #define ARCH_NETWORK ArchNetworkWinsock
 
+struct WakeSocketPair;
+
 class ArchSocketImpl {
 public:
     SOCKET                m_socket;
     int                    m_refCount;
-    WSAEVENT            m_event;
-    bool                m_pollWrite;
 };
 
 class ArchNetAddressImpl {
@@ -103,9 +105,12 @@ private:
     void                throwError(int);
     void                throwNameError(int);
 
-private:
-    typedef std::list<WSAEVENT> EventList;
+    WakeSocketPair*     getOrCreateWakeSocket(ArchThread thread);
+    WakeSocketPair*     createWakeSocket();
+    void                closeWakeSocket(WakeSocketPair* pair);
 
+private:
     ArchMutex            m_mutex;
-    EventList            m_unblockEvents;
+    std::map<ArchThread, WakeSocketPair*> m_wakeSockets;
+    std::mutex            m_wakeMutex;
 };

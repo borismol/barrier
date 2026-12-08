@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/NetworkAddress.h"
+#include <cstddef>
 #include <functional>
 #include <list>
 #include <map>
@@ -30,6 +31,12 @@ public:
     void setCommandHandler(const std::string &command, std::function<void()> handler);
 
 private:
+    // Keep the number of simultaneously open command sockets bounded.  Each
+    // connection occupies a socket in the shared multiplexer, so an
+    // unauthenticated local process must not be able to open an unbounded
+    // number of them.
+    static const size_t kMaxClients = 64;
+
     using ClientList = std::list<ExternalCommandClientProxy *>;
     void init();
     void handleClientConnecting(const Event &, void *);

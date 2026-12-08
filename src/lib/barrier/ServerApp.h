@@ -30,6 +30,7 @@
 
 #include <map>
 #include <istream>
+#include <atomic>
 
 enum EServerState {
     kUninitialized,
@@ -69,6 +70,8 @@ public:
     static void reloadSignalHandler(Arch::ESignal, void*);
 
     void reloadConfig(const Event&, void*);
+    //! Queue a configuration reload, coalescing duplicate requests.
+    void queueReload();
     void loadConfig();
     bool loadConfig(const String& pathname);
     bool loadConfigInto(const String& pathname, Config& config);
@@ -118,6 +121,7 @@ public:
     PrimaryClient*        m_primaryClient;
     ClientListener*        m_listener;
     EventQueueTimer*    m_timer;
+    std::atomic<bool>    m_reloadPending;
     NetworkAddress*        m_barrierAddress;
 
 private:

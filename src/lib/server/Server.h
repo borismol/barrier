@@ -33,6 +33,8 @@
 #include "common/stdset.h"
 #include "common/stdvector.h"
 
+#include <functional>
+
 class BaseClientProxy;
 class EventQueueTimer;
 class PrimaryClient;
@@ -110,7 +112,8 @@ public:
     */
     Server(Config& config, PrimaryClient* primaryClient,
         barrier::Screen* screen, IEventQueue* events,
-        SocketMultiplexer* socketMultiplexer, ServerArgs const& args);
+        SocketMultiplexer* socketMultiplexer, ServerArgs const& args,
+        std::function<void()> reloadConfig = nullptr);
     ~Server();
 
 #ifdef BARRIER_TEST_ENV

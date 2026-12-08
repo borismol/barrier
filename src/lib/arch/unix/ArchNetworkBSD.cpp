@@ -207,8 +207,9 @@ ArchNetworkBSD::listenOnSocket(ArchSocket s)
 {
     assert(s != NULL);
 
-    // hardcoding backlog
-    if (listen(s->m_fd, 3) == -1) {
+    // use the platform maximum: several short-lived connections (for
+    // example the external command channel) can arrive at once
+    if (listen(s->m_fd, SOMAXCONN) == -1) {
         throwError(errno);
     }
 }

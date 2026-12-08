@@ -193,7 +193,12 @@ void SocketMultiplexer::service_thread()
             }
         }
         catch (XArchNetwork& e) {
-            LOG((CLOG_WARN "error in socket multiplexer: %s", e.what()));
+            // The poll set may contain a socket that was closed or be too
+            // large for the platform poller.  Rebuild it on the next
+            // iteration instead of retrying the same failing set forever.
+            LOG((CLOG_WARN "error in socket multiplexer (%d sockets): %s",
+                 (int)pfds.size(), e.what()));
+            m_update = true;
             status = 0;
         }
 
